@@ -27,7 +27,6 @@ import sys         # sys.argv (传给 Gst.init)
 import time        # sleep (等待 pipeline 状态切换)
 import traceback   # 异常时打印调用栈
 import threading   # GLib.MainLoop 运行在 daemon 线程
-import collections # deque (SEI 时间戳 FIFO)
 import socket      # RTSP server 端口占用预检查
 import numpy as np # 仅 timestamp overlay 场景用, 不影响模块加载
 
@@ -310,10 +309,10 @@ class GStreamerObject:
         self._rtsp_mount_path: str = ""
         self._actual_vcodec: str = gst_cfg.vcodec # auto 解析后的实际编码器, 供 SEI NAL 类型判断
 
-        # FIFO 时间戳队列: send_carla_frame 入队, parser.src probe 出队, 按位置配对。
-        # HACK: maxlen 溢出时会导致此后队列偏移
-        self._sei_ts_queue: collections.deque = collections.deque(maxlen=5)
-        self._sei_lock = threading.Lock()         # 保护 _sei_ts_queue 的跨线程读写
+        self._session_lock = threading.Lock()
+        self._timestamp_caps = Gst.Caps.from_string(
+            "timestamp/x-unix" if gst_cfg.sei_use_local_time else "timestamp/x-carla"
+        )
 
     # ==========================================================================
     #  Pipeline 字符串构建 —— 拼字符串, 一行 Gst.parse_launch() 解析
@@ -361,7 +360,6 @@ class GStreamerObject:
         br = int(self._parse_bitrate(self._gst_cfg.video_bitrate))  # kbps
         gop = self._gst_cfg.input_fps  # GOP（两个 I 帧之间的帧数） = 帧率, 即每秒一个 I 帧
 
-        # zerolatency=true + bframes=0 保证SEI队列 push-buffer 与 AU 输出 1:1 且不乱序
         encoder_map = {
             # 软件 H.264 — key-int-max=GOP 长度, zerolatency 调优 (默认 VBR)
             "x264enc":   f"x264enc tune=zerolatency speed-preset=ultrafast bitrate={br} key-int-max={gop} bframes=0",
@@ -590,20 +588,15 @@ class GStreamerObject:
         media.connect("unprepared", self._on_rtsp_media_unprepared, appsrc)
         self._attach_sei_probe(element, appsrc)
 
-        with self._sei_lock:
-            qleft = len(self._sei_ts_queue)
-            # 清掉上一会话残留的 SEI 时间戳队列，否则会导致SEI错位
-            self._sei_ts_queue.clear()
+        with self._session_lock:
             self._pipeline = element
             self._appsrc = appsrc
-            print(f"[{self._gst_cfg.label}] RTSP media-configure "
-                  f"sei_queue_left={qleft} (残留已丢弃)")
 
         print(f"[{self._gst_cfg.label}] RTSP client connected, appsrc ready")
 
     def _on_rtsp_media_unprepared(self, media, owner):
         """客户端断开连接时的回调函数"""
-        with self._sei_lock:
+        with self._session_lock:
             # 校验断开的是否为本轮会话，防止断开后马上重连，误将新会话停止
             if self._appsrc is not owner:
                 print(f"[{self._gst_cfg.label}] RTSP media-unprepared ignored "
@@ -613,8 +606,6 @@ class GStreamerObject:
             # 共享 media 释放后清理引用，避免推帧到失效对象
             self._appsrc = None
             self._pipeline = None
-            # 顺便清理一下SEI队列，防止新会话误用旧会话的时间戳
-            self._sei_ts_queue.clear()
 
         print(f"[{self._gst_cfg.label}] RTSP media unprepared, appsrc cleared")
 
@@ -662,20 +653,19 @@ class GStreamerObject:
             frame_data = raw_data.tobytes() if isinstance(raw_data, memoryview) else bytes(raw_data)
             buf = Gst.Buffer.new_wrapped(frame_data)
 
-            # FIFO 入队时间戳 (纳秒), probe 按帧顺序出队
             if self._gst_cfg.sei_use_local_time:
-                ts_ns = int(time.time() * 1_000_000_000)
+                ts_ns = time.time_ns()
             else:
                 ts_ns = int(carla_image.timestamp * 1_000_000_000)
-            with self._sei_lock:
+            if buf.add_reference_timestamp_meta(self._timestamp_caps, ts_ns, Gst.CLOCK_TIME_NONE) is None:
+                raise RuntimeError("Cannot attach ReferenceTimestampMeta")
+            with self._session_lock:
                 # 防止拷贝期间切换会话
                 if self._appsrc is not appsrc:
                     return
-                self._sei_ts_queue.append(ts_ns)
 
             ret = appsrc.emit("push-buffer", buf)
             if ret != Gst.FlowReturn.OK:
-                # HACK: 失败时应从_sei_ts_queue中移除对应的时间戳
                 print(f"[WARN] {self._gst_cfg.label} push-buffer: {ret}")
         except Exception as e:
             print(f"[ERROR] {self._gst_cfg.label} send_carla_frame: {e}")
@@ -697,7 +687,6 @@ class GStreamerObject:
             payloadSize: 09
             payload: 3B (';') + 8字节 big-endian uint64 UTC 纳秒时间戳
         """
-        # print(f"[{self._gst_cfg.label}] probe SEI ns={ts_ns}  PTS={buffer.pts} ns  queue_left={len(self._sei_ts_queue)}")
 
         vcodec = self._actual_vcodec or self._gst_cfg.vcodec
         is_h265 = self._is_h265(vcodec)
@@ -765,33 +754,25 @@ class GStreamerObject:
         return merged
 
     def _on_encoder_output(self, pad: Gst.Pad, info: Gst.PadProbeInfo, owner) -> Gst.PadProbeReturn:
-        """
-        encoder 输出 probe 回调, 在编码后的 buffer 前注入 SEI。
-
-        在 parser 的 sink pad 上拦截每个 buffer, 读取 _last_timestamp_us,
-        构造 SEI NAL 并插入到 buffer 前面。
-        """
-        # t0 = time.perf_counter()
+        """在 parser 的 src pad 读取当前 AU 携带的时间戳，注入自定义 SEI。"""
 
         buffer = info.get_buffer()
         if buffer is None:
             return Gst.PadProbeReturn.OK
 
-        with self._sei_lock:
+        with self._session_lock:
             # 检查当前会话是否与初始化时一致, 防止重连后旧会话残留的回调导致时间戳错位
             if self._appsrc is not owner:
                 return Gst.PadProbeReturn.DROP
-            if not self._sei_ts_queue:
-                # 无可信时间戳则丢弃此帧
-                print(f"[WARN] {self._gst_cfg.label} SEI 队列空, 丢弃该AU，可能存在SEI错位")
-                return Gst.PadProbeReturn.DROP
-            ts_ns = self._sei_ts_queue.popleft()
 
-        new_buf = self._inject_sei(buffer, ts_ns)
+        meta = buffer.get_reference_timestamp_meta(self._timestamp_caps)
+        if meta is None:
+            print(f"[WARN] {self._gst_cfg.label} 缺少 ReferenceTimestampMeta，丢弃该 AU")
+            return Gst.PadProbeReturn.DROP
+
+        new_buf = self._inject_sei(buffer, meta.timestamp)
         info.set_buffer(new_buf)
 
-        # dt_us = (time.perf_counter() - t0) * 1_000_000
-        # print(f"[{self._gst_cfg.label}] probe耗时 dt={dt_us:.1f} us")
         return Gst.PadProbeReturn.OK
 
     def _on_bus_message(self, bus, msg):
