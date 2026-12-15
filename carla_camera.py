@@ -98,6 +98,7 @@ def make_gst_config(stream_cfg, camera_cfg):
     cfg.input_fps = fps
     cfg.input_pix_fmt = stream_cfg.get("input_pix_fmt", "BGRA")          # CARLA 相机输出为 BGRA 格式
     cfg.vcodec = stream_cfg.get("vcodec", "auto")                        # 编码器：auto 表示自动选择
+    cfg.sei_use_local_time = stream_cfg.get("sei_use_local_time", True)
     cfg.video_bitrate = stream_cfg.get("video_bitrate", "4000k")         # 视频码率
     cfg.output_mode = stream_cfg.get("output_mode", "rtsp_server")       # 输出模式：RTSP 服务器
     cfg.output_host = stream_cfg.get("output_host", "0.0.0.0")           # RTSP 监听地址

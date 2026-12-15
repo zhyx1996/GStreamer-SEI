@@ -108,7 +108,7 @@ class GStreamerConfig:
         self.output_url: str = "rtsp://127.0.0.1:8554/stream/cam_front_left"  # RTSP 推流地址
 
         # ── 杂项 ──
-        self.label: str = "gst-carla"            # 日志标签, 区分多实例
+        self.label: str = "gst-carla"           # 日志标签, 区分多实例
         self.sei_use_local_time: bool = True    # True=SEI 用本地系统时间; False=用 Carla 仿真时间戳
 
 
@@ -309,10 +309,12 @@ class GStreamerObject:
         self._rtsp_mount_path: str = ""
         self._actual_vcodec: str = gst_cfg.vcodec # auto 解析后的实际编码器, 供 SEI NAL 类型判断
 
-        self._session_lock = threading.Lock()
-        self._timestamp_caps = Gst.Caps.from_string(
-            "timestamp/x-unix" if gst_cfg.sei_use_local_time else "timestamp/x-carla"
-        )
+        self._session_lock = threading.Lock()   # 保护 RTSP 会话状态
+        self._next_warning = 0.0                # SEI 失败日志限频
+        self._local_time = gst_cfg.sei_use_local_time   # 使用本地/仿真时间戳
+        self._unix_caps = Gst.Caps.from_string("timestamp/x-unix")
+        self._carla_caps = Gst.Caps.from_string("timestamp/x-carla")
+        self._timestamp_caps = self._unix_caps.merge(self._carla_caps) # 表示任选其一
 
     # ==========================================================================
     #  Pipeline 字符串构建 —— 拼字符串, 一行 Gst.parse_launch() 解析
@@ -360,11 +362,12 @@ class GStreamerObject:
         br = int(self._parse_bitrate(self._gst_cfg.video_bitrate))  # kbps
         gop = self._gst_cfg.input_fps  # GOP（两个 I 帧之间的帧数） = 帧率, 即每秒一个 I 帧
 
+        # zerolatency=true + bframes=0 降低编码延迟和帧重排延迟
         encoder_map = {
             # 软件 H.264 — key-int-max=GOP 长度, zerolatency 调优 (默认 VBR)
             "x264enc":   f"x264enc tune=zerolatency speed-preset=ultrafast bitrate={br} key-int-max={gop} bframes=0",
             # 软件 H.265 (默认 VBR)
-            "x265enc":   f"x265enc tune=zerolatency speed-preset=ultrafast bitrate={br} key-int-max={gop} bframes=0",
+            "x265enc":   f"x265enc tune=zerolatency speed-preset=ultrafast bitrate={br} key-int-max={gop} option-string=bframes=0",
             # NVIDIA H.264 — NVENC VBR 模式: zerolatency=true, bframes=0
             "nvh264enc": f"nvh264enc bitrate={br} preset=low-latency-hq rc-mode=vbr gop-size={gop} zerolatency=true bframes=0",
             # NVIDIA H.265 — NVENC VBR 模式
@@ -470,11 +473,11 @@ class GStreamerObject:
         Returns: True 成功 / False 失败
         """
 
-        # 如果使用内置RTSP server，则转到_initialize_rtsp_server
-        if self._gst_cfg.output_mode == "rtsp_server":
-            return self._initialize_rtsp_server()
-
         try:
+            # 如果使用内置RTSP server，则转到_initialize_rtsp_server
+            if self._gst_cfg.output_mode == "rtsp_server":
+                return self._initialize_rtsp_server()
+
             pipeline_str = self._build_pipeline_string()
             print(f"[{self._gst_cfg.label}] pipeline:\n  {pipeline_str}")
 
@@ -530,14 +533,9 @@ class GStreamerObject:
             element: 本次会话的 pipeline/bin (media.get_element() 的返回值)。
             owner:   本次会话的 appsrc 对象, 作为会话身份凭证，由调用方显式传入。
         """
-        parser = element.get_by_name("parser") if element else None
-        if not parser:
-            return
-        src_pad = parser.get_static_pad("src")
-        if src_pad:
-            src_pad.add_probe(Gst.PadProbeType.BUFFER, self._on_encoder_output,
-                              owner)
-            print(f"[{self._gst_cfg.label}] SEI probe attached to parser src pad")
+        src_pad = element.get_by_name("parser").get_static_pad("src")
+        if not src_pad.add_probe(Gst.PadProbeType.BUFFER, self._on_encoder_output, owner):
+            raise RuntimeError("Cannot attach SEI probe")
 
     def _initialize_rtsp_server(self) -> bool:
         """注册一路 RTSP mount 到共享 gst-rtsp-server，客户端连接后通过 appsrc 推实时帧。"""
@@ -586,9 +584,12 @@ class GStreamerObject:
 
         # 设置断开回调和SEI探针, 同时传入本次会话的 appsrc
         media.connect("unprepared", self._on_rtsp_media_unprepared, appsrc)
-        self._attach_sei_probe(element, appsrc)
-
         with self._session_lock:
+            # 防止过期回调覆盖当前会话
+            if factory is not self._rtsp_factory:
+                return
+
+            self._attach_sei_probe(element, appsrc)
             self._pipeline = element
             self._appsrc = appsrc
 
@@ -615,60 +616,56 @@ class GStreamerObject:
 
     def send_frame_in_bytes(self, data: bytes) -> None:
         """
-        发送一帧原始像素 (bytes)。
+        发送一帧原始像素数据，使用发送时的本地 Unix 时间作为 SEI 时间戳。
 
-        data 布局须与 input_pix_fmt 一致 (BGRA: width×height×4 字节)
-        Gst.Buffer.new_wrapped() 零拷贝 → appsrc.emit("push-buffer") 推入 pipeline
-        pipeline 未就绪时静默丢弃
+        data 须与配置的分辨率和 input_pix_fmt 一致，BGRA 每像素占 4 字节。
+        此入口始终使用本地时间，不受 sei_use_local_time 配置影响。
         """
-        if not self._ready or self._appsrc is None:
+        appsrc = self._appsrc # 避免函数执行过程中 _appsrc 被置空
+        if not self._ready or appsrc is None:
             return
         try:
-            buf = Gst.Buffer.new_wrapped(data)             # 零拷贝, 共享内存
-            ret = self._appsrc.emit("push-buffer", buf)    # 推入 pipeline
-            if ret != Gst.FlowReturn.OK:                   # 非 OK → 下游出错
-                print(f"[WARN] {self._gst_cfg.label} push-buffer: {ret}")
+            self._push_frame(appsrc, data, time.time_ns(), self._unix_caps)
         except Exception as e:
             print(f"[ERROR] {self._gst_cfg.label} send_frame_in_bytes: {e}")
 
     def send_carla_frame(self, carla_image) -> None:
         """
-        发送 Carla 传感器图像。
+        发送一帧 CARLA 相机图像，图像分辨率须与配置一致。
 
-        直接取 carla_image.raw_data (BGRA memoryview), 显式转 bytes 后推入 GStreamer。
-
-        carla_image 属性:
-			raw_data   (memoryview) BGRA 像素
-			width      (int)     须 = input_width
-			height     (int)     须 = input_height
-			timestamp  (double)  仿真时间戳 (秒, 用于 SEI 注入)
-			frame      (int)     帧序号
+        从 carla_image.raw_data 读取 BGRA 像素。SEI 时间戳由 sei_use_local_time 决定：
+            True   使用发送时的本地 Unix 时间。
+            False  使用 carla_image.timestamp 表示的仿真时间，单位从秒转换为纳秒。
         """
-
         appsrc = self._appsrc
         if not self._ready or appsrc is None:
             return
         try:
-            raw_data = carla_image.raw_data
-            frame_data = raw_data.tobytes() if isinstance(raw_data, memoryview) else bytes(raw_data)
-            buf = Gst.Buffer.new_wrapped(frame_data)
-
-            if self._gst_cfg.sei_use_local_time:
-                ts_ns = time.time_ns()
-            else:
-                ts_ns = int(carla_image.timestamp * 1_000_000_000)
-            if buf.add_reference_timestamp_meta(self._timestamp_caps, ts_ns, Gst.CLOCK_TIME_NONE) is None:
-                raise RuntimeError("Cannot attach ReferenceTimestampMeta")
-            with self._session_lock:
-                # 防止拷贝期间切换会话
-                if self._appsrc is not appsrc:
-                    return
-
-            ret = appsrc.emit("push-buffer", buf)
-            if ret != Gst.FlowReturn.OK:
-                print(f"[WARN] {self._gst_cfg.label} push-buffer: {ret}")
+            ts_ns = time.time_ns() if self._local_time else int(carla_image.timestamp * 1_000_000_000)
+            caps = self._unix_caps if self._local_time else self._carla_caps
+            self._push_frame(appsrc, carla_image.raw_data, ts_ns, caps)
         except Exception as e:
             print(f"[ERROR] {self._gst_cfg.label} send_carla_frame: {e}")
+
+    def _push_frame(self, appsrc, raw_data, ts_ns: int, caps: Gst.Caps) -> None:
+        """
+        将原始像素和参考时间戳封装到同一个 Gst.Buffer，推入 appsrc。
+
+        raw_data 为 bytes 或 memoryview，ts_ns 为纳秒时间戳，caps 标识时间来源。
+        """
+        # memoryview 转为 bytes 时会拷贝，已有的 bytes 直接复用。
+        frame_data = raw_data.tobytes() if isinstance(raw_data, memoryview) else bytes(raw_data)
+        buf = Gst.Buffer.new_wrapped(frame_data)
+
+        # 参考时间戳独立于视频 PTS。
+        if not buf.add_reference_timestamp_meta(caps, ts_ns, Gst.CLOCK_TIME_NONE):
+            raise RuntimeError("Cannot attach reference timestamp")
+        if self._appsrc is not appsrc:  # 准备 Buffer 期间会话已切换，丢弃旧会话的帧
+            return
+
+        ret = appsrc.emit("push-buffer", buf)
+        if ret != Gst.FlowReturn.OK:
+            print(f"[WARN] {self._gst_cfg.label} push-buffer: {ret}")
 
     # ==========================================================================
     #  内部: SEI 注入 & Bus 消息处理 & 资源清理
@@ -734,7 +731,8 @@ class GStreamerObject:
             sei_nal += bytearray([0x06])            # H.264 NAL header (type=6)
         sei_nal += bytearray([0xC8])                # payloadType = 200
         sei_nal += bytearray([len(sei_payload)])    # payloadSize (RBSP 大小, 固定 9)
-        sei_nal += ebsp_payload                     # 已做防竞争处理的 payload (EBSP)
+        sei_nal += ebsp_payload                     # 已做防竞争处理的 payload (EBSP, Encapsulated Byte Sequence Payload)
+        sei_nal += bytearray([0x80])                # rbsp_trailing_bits，SEI RBSP 的结束标记
 
         # print(
         #     f"[{self._gst_cfg.label}] SEI codec={vcodec} len={len(sei_nal)} hex={sei_nal.hex(' ')}",
@@ -754,26 +752,29 @@ class GStreamerObject:
         return merged
 
     def _on_encoder_output(self, pad: Gst.Pad, info: Gst.PadProbeInfo, owner) -> Gst.PadProbeReturn:
-        """在 parser 的 src pad 读取当前 AU 携带的时间戳，注入自定义 SEI。"""
-
-        buffer = info.get_buffer()
-        if buffer is None:
-            return Gst.PadProbeReturn.OK
+        """
+        encoder 输出 probe 回调, 在编码后的 buffer 前注入 SEI。
+        """
 
         with self._session_lock:
-            # 检查当前会话是否与初始化时一致, 防止重连后旧会话残留的回调导致时间戳错位
-            if self._appsrc is not owner:
+            if self._appsrc is not owner: # 旧会话残留校验
                 return Gst.PadProbeReturn.DROP
-
-        meta = buffer.get_reference_timestamp_meta(self._timestamp_caps)
-        if meta is None:
-            print(f"[WARN] {self._gst_cfg.label} 缺少 ReferenceTimestampMeta，丢弃该 AU")
-            return Gst.PadProbeReturn.DROP
-
-        new_buf = self._inject_sei(buffer, meta.timestamp)
-        info.set_buffer(new_buf)
-
-        return Gst.PadProbeReturn.OK
+            try:
+                buffer = info.get_buffer()
+                # 读取时间戳 Meta
+                meta = buffer.get_reference_timestamp_meta(self._timestamp_caps)
+                # 缺少 Meta 时丢帧
+                if meta is None:
+                    raise RuntimeError('missing ReferenceTimestampMeta')
+                info.set_buffer(self._inject_sei(buffer, meta.timestamp))
+                return Gst.PadProbeReturn.OK
+            except Exception as error:
+                # 日志限频
+                now = time.monotonic()
+                if now >= self._next_warning:
+                    print(f'[WARN] {self._gst_cfg.label} SEI frame dropped: {error}')
+                    self._next_warning = now + 5
+                return Gst.PadProbeReturn.DROP
 
     def _on_bus_message(self, bus, msg):
         """
@@ -797,18 +798,24 @@ class GStreamerObject:
 
     def _cleanup_internal(self):
         """内部清理, 安全可重入。"""
-        self._ready = False
-        if self._rtsp_factory is not None:
+        # 先加锁并快照状态
+        with self._session_lock:
+            self._ready = False
+            factory, self._rtsp_factory = self._rtsp_factory, None
+            pipeline, self._pipeline = self._pipeline, None
+            self._appsrc = None
+
+        # 释放 RTSP factory、pipeline 置为 NULL，放到锁外执行
+        if factory is not None:
             SharedRtspServer.remove_factory(self._rtsp_server_key, self._rtsp_mount_path)
             self._rtsp_server_key = None
             self._rtsp_mount_path = ""
-        self._rtsp_factory = None
         # pipeline → NULL: 释放编码器上下文、网络连接等
         # 用线程 + 超时防止阻塞 (rtspclientsink 网络超时可能很久)
-        if self._pipeline:
+        if pipeline:
             def _set_null():
                 try:
-                    self._pipeline.set_state(Gst.State.NULL)
+                    pipeline.set_state(Gst.State.NULL)
                 except Exception:
                     pass
             t = threading.Thread(target=_set_null, daemon=True)
@@ -816,8 +823,6 @@ class GStreamerObject:
             t.join(timeout=2.0)  # 最多等 2 秒
             if t.is_alive():
                 print(f"[{self._gst_cfg.label}] WARNING: set_state(NULL) timeout, forcing...")
-            self._pipeline = None
-        self._appsrc = None
         # 退出 GLib 主循环: 让后台线程从 main_loop.run() 返回
         if self._main_loop:
             try:

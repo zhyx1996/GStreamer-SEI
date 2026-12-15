@@ -31,7 +31,8 @@ CAMERA_FPS = 10
 RTSP_SERVER_PORT = 8554
 RTSP_MOUNT = "/stream/cam_front_left"
 RTSP_URL = "rtsp://127.0.0.1:8554/stream/cam_front_left"
-VIDEO_PATH = r"D:\Navigation\Code\gst\test.mp4"
+VIDEO_PATH = os.path.join(os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__)), "test.mp4")
+SEI_USE_LOCAL_TIME = True
 # =============================================
 
 
@@ -43,6 +44,7 @@ def make_gst_config(mount=RTSP_MOUNT, label="gst-demo"):
     cfg.input_fps = CAMERA_FPS
     cfg.input_pix_fmt = "BGRA"
     cfg.vcodec = "auto"     # 自动检测: NVIDIA GPU → nvh265enc, 否则 → x265enc
+    cfg.sei_use_local_time = SEI_USE_LOCAL_TIME
     cfg.video_bitrate = "4000k"
     cfg.output_mode = "rtsp_server"  # rtsp_server / rtsp
     cfg.output_host = "0.0.0.0"

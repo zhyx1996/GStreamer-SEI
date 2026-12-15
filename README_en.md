@@ -53,10 +53,10 @@ python demo.py --video
 python demo.py --carla
 ```
 
-By default, the `--video` mode reads:
+By default, `--video` reads the following file next to the script or executable:
 
 ```text
-D:\Navigation\Code\gst\test.mp4
+test.mp4
 ```
 
 By default, it starts a built-in RTSP Server listening on:
@@ -186,17 +186,17 @@ NAL header:    4E 01     (H.265 PREFIX_SEI, type=39)
               / 06         (H.264 SEI, type=6)
 payloadType:   C8         (200, custom)
 payloadSize:   09
-payload:       3B + 8 bytes big-endian uint64 UTC nanosecond timestamp
+payload:       3B + 8 bytes big-endian uint64 nanosecond timestamp
 ```
 
 The sender injects SEI after the parser's src pad. If `vcodec="auto"` is used, the code saves the actual selected encoder to avoid accidentally injecting an H.264 SEI header into an H.265 stream.
 
-The timestamp source is controlled by sei_use_local_time:
+`send_frame_in_bytes()` always uses the sender's Unix time. For CARLA images, set `stream.sei_use_local_time` in YAML or `SEI_USE_LOCAL_TIME` in the demo.
 
-- 	rue (default): sender local system time (UTC nanoseconds). Can be subtracted from the receiver wall clock to get end-to-end latency.
-- alse: CARLA simulation time (carla_image.timestamp converted to nanoseconds). Intended for simulation-time alignment; do not subtract from wall clock.
+- `true` (default) uses Unix time when the send function runs.
+- `false` uses CARLA simulation time from `image.timestamp`.
 
-The payload is always nanoseconds in both cases, so parsing is identical.
+Both use nanoseconds. The payload does not identify the clock.
 
 ## Windows Log Notes
 
@@ -267,7 +267,7 @@ void parseSei(GstBuffer* buffer)
 
         if (di < 9 || cleanPayload[0] != ';') break;
 
-        // 8 bytes big-endian uint64 UTC ns
+        // 8 bytes big-endian uint64 ns
         uint64_t utcNs = 0;
         for (int j = 0; j < 8; ++j)
             utcNs = (utcNs << 8) | cleanPayload[1 + j];

@@ -21,6 +21,7 @@ stream:
   input_pix_fmt: BGRA
   vcodec: auto
   video_bitrate: 4000k
+  sei_use_local_time: true  # true: 本地时间，false: CARLA 仿真时间
 
 # 支持单车辆多相机：继续在 cameras 下追加相机即可。
 cameras:

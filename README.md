@@ -55,10 +55,10 @@ python demo.py --video
 python demo.py --carla
 ```
 
-默认 `--video` 模式会读取：
+`--video` 默认读取脚本或 EXE 同目录下的视频：
 
 ```text
-D:\Navigation\Code\gst\test.mp4
+test.mp4
 ```
 
 默认会启动内置 RTSP Server，监听：
@@ -188,17 +188,17 @@ NAL 头:    4E 01     (H.265 PREFIX_SEI, type=39)
           / 06         (H.264 SEI, type=6)
 payloadType: C8        (200, 自定义)
 payloadSize: 09
-payload:    3B + 8 字节 big-endian uint64 UTC 纳秒时间戳
+payload:    3B + 8 字节 big-endian uint64 纳秒时间戳
 ```
 
 发送端会在 parser 的 src pad 后注入 SEI。若使用 `vcodec="auto"`，代码会保存实际选择的编码器，避免 H.265 流误注入 H.264 SEI header。
 
-时间戳来源由 sei_use_local_time 决定：
+`send_frame_in_bytes()` 始终使用发送时的本地 Unix 时间。CARLA 图像的时间源由 YAML 中的 `stream.sei_use_local_time` 或 Demo 中的 `SEI_USE_LOCAL_TIME` 决定。
 
-- 	rue（默认）：推流端本机系统时间（UTC 纳秒），可与接收端墙钟直接相减算端到端延迟。
-- alse：CARLA 仿真时间（carla_image.timestamp 转纳秒），用于仿真时间对齐，不能与墙钟相减。
+- `true`（默认）使用调用发送函数时的本地 Unix 时间。
+- `false` 使用 `image.timestamp` 提供的 CARLA 仿真时间。
 
-两种情况下 payload 都是纳秒，解析方式相同。
+两种时间戳单位均为纳秒，payload 中不包含时间源标识。
 
 ## Windows 日志说明
 
@@ -269,7 +269,7 @@ void parseSei(GstBuffer* buffer)
 
         if (di < 9 || cleanPayload[0] != ';') break;
 
-        // 8 字节 big-endian uint64 UTC ns
+        // 8 字节 big-endian uint64 ns
         uint64_t utcNs = 0;
         for (int j = 0; j < 8; ++j)
             utcNs = (utcNs << 8) | cleanPayload[1 + j];
